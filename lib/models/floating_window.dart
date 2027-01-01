@@ -34,12 +34,31 @@ enum FloatingWindowTheme {
   };
 }
 
+enum FloatingWindowStyle {
+  mono('mono'),
+  frost('frost'),
+  warm('warm'),
+  vibrant('vibrant');
+
+  const FloatingWindowStyle(this.wireValue);
+
+  final String wireValue;
+
+  static FloatingWindowStyle fromWire(Object? value) => switch (value) {
+    'frost' => FloatingWindowStyle.frost,
+    'warm' => FloatingWindowStyle.warm,
+    'vibrant' => FloatingWindowStyle.vibrant,
+    _ => FloatingWindowStyle.mono,
+  };
+}
+
 @immutable
 class FloatingWindowConfig {
   const FloatingWindowConfig({
     this.enabled = false,
     this.layout = FloatingWindowLayout.compact,
     this.theme = FloatingWindowTheme.mildGlass,
+    this.style = FloatingWindowStyle.mono,
     this.scale = 100,
     this.opacity = 96,
     this.x = -1,
@@ -59,6 +78,7 @@ class FloatingWindowConfig {
   final bool enabled;
   final FloatingWindowLayout layout;
   final FloatingWindowTheme theme;
+  final FloatingWindowStyle style;
   final int scale;
   final int opacity;
   final int x;
@@ -78,6 +98,7 @@ class FloatingWindowConfig {
     bool? enabled,
     FloatingWindowLayout? layout,
     FloatingWindowTheme? theme,
+    FloatingWindowStyle? style,
     int? scale,
     int? opacity,
     int? x,
@@ -97,6 +118,7 @@ class FloatingWindowConfig {
       enabled: enabled ?? this.enabled,
       layout: layout ?? this.layout,
       theme: theme ?? this.theme,
+      style: style ?? this.style,
       scale: (scale ?? this.scale).clamp(75, 145),
       opacity: (opacity ?? this.opacity).clamp(30, 100),
       x: x ?? this.x,
@@ -118,6 +140,7 @@ class FloatingWindowConfig {
     'enabled': enabled,
     'layout': layout.wireValue,
     'theme': theme.wireValue,
+    'style': style.wireValue,
     'scale': scale,
     'opacity': opacity,
     'x': x,
@@ -149,6 +172,7 @@ class FloatingWindowConfig {
       enabled: readBool('enabled', false),
       layout: FloatingWindowLayout.fromWire(json['layout']),
       theme: FloatingWindowTheme.fromWire(json['theme']),
+      style: FloatingWindowStyle.fromWire(json['style']),
       scale: readInt('scale', 100).clamp(75, 145),
       opacity: readInt('opacity', 96).clamp(30, 100),
       x: readInt('x', -1),
@@ -173,6 +197,7 @@ class FloatingWindowConfig {
         other.enabled == enabled &&
         other.layout == layout &&
         other.theme == theme &&
+        other.style == style &&
         other.scale == scale &&
         other.opacity == opacity &&
         other.x == x &&
@@ -194,6 +219,7 @@ class FloatingWindowConfig {
     enabled,
     layout,
     theme,
+    style,
     scale,
     opacity,
     x,

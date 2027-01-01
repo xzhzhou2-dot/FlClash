@@ -25,6 +25,13 @@ class FloatingWindowView extends ConsumerWidget {
     FloatingWindowTheme.oled => zh ? '纯黑高对比' : 'Pure Dark',
   };
 
+  String _styleLabel(FloatingWindowStyle style, bool zh) => switch (style) {
+    FloatingWindowStyle.mono => zh ? '极简素雅（无彩色）' : 'Monochrome Minimal',
+    FloatingWindowStyle.frost => zh ? '冰蓝冷调' : 'Cool Frost',
+    FloatingWindowStyle.warm => zh ? '暖沙微光' : 'Warm Sand',
+    FloatingWindowStyle.vibrant => zh ? '多彩仪表' : 'Vibrant Multi-color',
+  };
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final zh = _isZh(context);
@@ -51,8 +58,16 @@ class FloatingWindowView extends ConsumerWidget {
             ],
           ),
           generateSection(
-            title: zh ? '外观与材质' : 'Appearance',
+            title: zh ? '外观与风格' : 'Appearance',
             items: [
+              ListItem<FloatingWindowStyle>.options(
+                title: Text(zh ? '浮窗风格（配色）' : 'Color Style'),
+                options: FloatingWindowStyle.values,
+                value: config.style,
+                textBuilder: (v) => _styleLabel(v, zh),
+                onChanged: (value) =>
+                    notifier.update((s) => s.copyWith(style: value)),
+              ),
               ListItem<FloatingWindowLayout>.options(
                 title: Text(zh ? '外观形态' : 'Layout'),
                 options: FloatingWindowLayout.values,
@@ -62,7 +77,7 @@ class FloatingWindowView extends ConsumerWidget {
                     notifier.update((s) => s.copyWith(layout: value)),
               ),
               ListItem<FloatingWindowTheme>.options(
-                title: Text(zh ? '配色材质' : 'Material'),
+                title: Text(zh ? '背景材质' : 'Material'),
                 options: FloatingWindowTheme.values,
                 value: config.theme,
                 textBuilder: (v) => _themeLabel(v, zh),

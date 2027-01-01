@@ -193,6 +193,9 @@ class _FloatingWindowManagerState extends ConsumerState<FloatingWindowManager> {
         theme: events.containsKey('theme')
             ? FloatingWindowTheme.fromWire(events['theme'])
             : null,
+        style: events.containsKey('style')
+            ? FloatingWindowStyle.fromWire(events['style'])
+            : null,
         locked: events['locked'] is bool ? events['locked'] as bool : null,
         clickThrough: events['clickThrough'] is bool
             ? events['clickThrough'] as bool
@@ -266,6 +269,7 @@ class _FloatingWindowManagerState extends ConsumerState<FloatingWindowManager> {
       'visible': true,
       'layout': config.layout.wireValue,
       'theme': config.theme.wireValue,
+      'style': config.style.wireValue,
       'scale': config.scale,
       'opacity': config.opacity,
       'x': config.x,

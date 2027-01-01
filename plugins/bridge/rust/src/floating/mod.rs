@@ -1,9 +1,9 @@
 //! Ultra-lightweight native Win32 floating traffic overlay for Windows.
 //!
-//! Renders via a single 32-bit premultiplied BGRA software canvas (antialiased
-//! rounded surfaces, sparklines, and grayscale-AA GDI text) composited over
-//! Windows DWM Acrylic/Blur-Behind (or `UpdateLayeredWindow` with hardware
-//! `WS_EX_TRANSPARENT` click-through when locked). Uses ~2 MB RAM and <0.1% CPU.
+//! Renders uniformly via a single 32-bit premultiplied BGRA software canvas
+//! presented with `UpdateLayeredWindow` in both unlocked and locked states
+//! (toggling only `WS_EX_TRANSPARENT` when click-through is enabled), ensuring
+//! identical crisp rounded corners and translucency before and after locking.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -11,23 +11,19 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use host::desktop::windows_version;
 use serde_json::Value;
-use windows_sys::core::{w, BOOL, PCWSTR};
+use windows_sys::core::{w, PCWSTR};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRoundRectRgn,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, GetDC, GetMonitorInfoW, InvalidateRect,
-    MonitorFromWindow, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn,
-    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
-    FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, GetDC, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
+    HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows_sys::Win32::UI::Controls::MARGINS;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -47,27 +43,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-const WM_MOUSELEAVE: u32 = 0x02A3;
-
 const CLASS_NAME: PCWSTR = w!("FLCLASH_FLOATING_OVERLAY");
 const WM_OVERLAY_SYNC: u32 = WM_APP + 0x21;
-
-const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-const DWMWA_BORDER_COLOR: u32 = 34;
-const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
-const DWMWCP_ROUND: i32 = 2;
-const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
-const DWMSBT_NONE: i32 = 1;
-const DWMSBT_TRANSIENTWINDOW: i32 = 3;
-const WINDOWS_11_BUILD: u32 = 22000;
-const SYSTEM_BACKDROP_BUILD: u32 = 22621;
-
-const ACCENT_DISABLED: i32 = 0;
-const ACCENT_ENABLE_BLURBEHIND: i32 = 3;
-const WCA_ACCENT_POLICY: i32 = 19;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const MENU_OPEN_MAIN: u32 = 1001;
+const MENU_STYLE_MONO: u32 = 1005;
+const MENU_STYLE_FROST: u32 = 1006;
+const MENU_STYLE_WARM: u32 = 1007;
+const MENU_STYLE_VIBRANT: u32 = 1008;
 const MENU_LAYOUT_PILL: u32 = 1010;
 const MENU_LAYOUT_COMPACT: u32 = 1011;
 const MENU_LAYOUT_CARD: u32 = 1012;
@@ -78,25 +62,6 @@ const MENU_THEME_OLED: u32 = 1023;
 const MENU_LOCK_POS: u32 = 1030;
 const MENU_LOCK_PASSTHROUGH: u32 = 1031;
 const MENU_HIDE: u32 = 1040;
-
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: i32,
-    accent_flags: i32,
-    gradient_color: u32,
-    animation_id: i32,
-}
-
-#[repr(C)]
-struct CompositionAttributeData {
-    attribute: i32,
-    data: *mut c_void,
-    size: usize,
-}
-
-type SetWindowCompositionAttribute =
-    unsafe extern "system" fn(HWND, *mut CompositionAttributeData) -> BOOL;
-type Farproc = unsafe extern "system" fn() -> isize;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LayoutKind {
@@ -151,11 +116,40 @@ impl ThemeKind {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StyleKind {
+    Mono,
+    Frost,
+    Warm,
+    Vibrant,
+}
+
+impl StyleKind {
+    fn from_str(s: &str) -> Self {
+        match s {
+            "frost" => Self::Frost,
+            "warm" => Self::Warm,
+            "vibrant" => Self::Vibrant,
+            _ => Self::Mono,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Mono => "mono",
+            Self::Frost => "frost",
+            Self::Warm => "warm",
+            Self::Vibrant => "vibrant",
+        }
+    }
+}
+
 #[derive(Clone)]
 struct OverlayData {
     visible: bool,
     layout: LayoutKind,
     theme: ThemeKind,
+    style: StyleKind,
     scale: i32,
     opacity: i32,
     x: i32,
@@ -190,6 +184,7 @@ impl Default for OverlayData {
             visible: false,
             layout: LayoutKind::Compact,
             theme: ThemeKind::MildGlass,
+            style: StyleKind::Mono,
             scale: 100,
             opacity: 96,
             x: -1,
@@ -229,6 +224,7 @@ struct PendingEvents {
     scale: Option<i32>,
     layout: Option<LayoutKind>,
     theme: Option<ThemeKind>,
+    style: Option<StyleKind>,
     locked: Option<bool>,
     click_through: Option<bool>,
 }
@@ -242,6 +238,7 @@ impl PendingEvents {
             && self.scale.is_none()
             && self.layout.is_none()
             && self.theme.is_none()
+            && self.style.is_none()
             && self.locked.is_none()
             && self.click_through.is_none()
     }
@@ -271,6 +268,9 @@ impl PendingEvents {
         }
         if let Some(v) = self.theme {
             map.insert("theme".into(), Value::from(v.as_str()));
+        }
+        if let Some(v) = self.style {
+            map.insert("style".into(), Value::from(v.as_str()));
         }
         if let Some(v) = self.locked {
             map.insert("locked".into(), Value::Bool(v));
@@ -315,26 +315,6 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
 
-fn composition_attribute() -> Option<SetWindowCompositionAttribute> {
-    static FUNCTION: OnceLock<Option<SetWindowCompositionAttribute>> = OnceLock::new();
-    *FUNCTION.get_or_init(|| unsafe {
-        let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
-        if user32.is_null() {
-            return None;
-        }
-        GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast())
-            .map(|function| std::mem::transmute::<Farproc, SetWindowCompositionAttribute>(function))
-    })
-}
-
-fn build_number() -> u32 {
-    windows_version().map_or(0, |v| v.build)
-}
-
-unsafe fn set_dwm_attr<T>(hwnd: HWND, attr: u32, value: &T) {
-    DwmSetWindowAttribute(hwnd, attr, (value as *const T).cast(), size_of::<T>() as u32);
-}
-
 /// Updates the floating window configuration and live metrics from Dart.
 ///
 /// # Safety
@@ -358,6 +338,7 @@ pub unsafe extern "C" fn flclash_floating_update(json_ptr: *const u8, json_len: 
             thread_started,
             ..
         } = &mut *guard;
+
         if let Some(v) = val.get("visible").and_then(Value::as_bool) {
             d.visible = v;
         }
@@ -366,6 +347,9 @@ pub unsafe extern "C" fn flclash_floating_update(json_ptr: *const u8, json_len: 
         }
         if let Some(v) = val.get("theme").and_then(Value::as_str) {
             d.theme = ThemeKind::from_str(v);
+        }
+        if let Some(v) = val.get("style").and_then(Value::as_str) {
+            d.style = StyleKind::from_str(v);
         }
         if let Some(v) = val.get("scale").and_then(Value::as_i64) {
             d.scale = (v as i32).clamp(75, 145);
@@ -378,7 +362,6 @@ pub unsafe extern "C" fn flclash_floating_update(json_ptr: *const u8, json_len: 
                 let x = x as i32;
                 let y = y as i32;
                 if x < 0 && y < 0 {
-                    // Explicit reset request from Dart
                     d.x = -1;
                     d.y = -1;
                     *position_initialized = false;
@@ -481,8 +464,7 @@ pub unsafe extern "C" fn flclash_floating_update(json_ptr: *const u8, json_len: 
     0
 }
 
-/// Polls pending user interaction events (dragged position, scale, menu toggles,
-/// or double-click open) as UTF-8 JSON. Returns bytes written, or `0` if none.
+/// Polls pending user interaction events as UTF-8 JSON. Returns bytes written, or `0`.
 ///
 /// # Safety
 /// `buf` must be valid for `buf_len` writable bytes.
@@ -528,9 +510,7 @@ struct WindowLocal {
     resize_start_scale: i32,
     last_width: i32,
     last_height: i32,
-    last_theme: Option<ThemeKind>,
-    last_layout: Option<LayoutKind>,
-    last_layered_passthrough: Option<bool>,
+    last_passthrough: Option<bool>,
     last_visible: bool,
 }
 
@@ -547,9 +527,7 @@ impl Default for WindowLocal {
             resize_start_scale: 100,
             last_width: 0,
             last_height: 0,
-            last_theme: None,
-            last_layout: None,
-            last_layered_passthrough: None,
+            last_passthrough: None,
             last_visible: false,
         }
     }
@@ -572,7 +550,8 @@ fn overlay_thread() {
         };
         RegisterClassW(&class);
 
-        let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        // Always WS_EX_LAYERED so unlocked & locked render identically via UpdateLayeredWindow.
+        let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
         let hwnd = CreateWindowExW(
             ex_style,
             CLASS_NAME,
@@ -653,7 +632,7 @@ fn compute_logical_size(d: &OverlayData) -> (f32, f32) {
 
     match d.layout {
         LayoutKind::Pill => {
-            let mut w = 22.0;
+            let mut w: f32 = 24.0;
             let mut parts = 0;
             if d.show_tun {
                 w += 48.0;
@@ -676,21 +655,18 @@ fn compute_logical_size(d: &OverlayData) -> (f32, f32) {
                 parts += 1;
             }
             if d.show_node {
-                w += 84.0;
+                w += 100.0;
                 parts += 1;
             }
             if parts > 1 {
-                w += (parts - 1) as f32 * 8.0;
+                w += (parts - 1) as f32 * 9.0;
             }
-            if d.locked {
-                w += 18.0;
-            }
-            (w.clamp(120.0, 560.0), 34.0)
+            (w.clamp(120.0, 620.0), 34.0)
         }
         LayoutKind::Compact => {
             let w: f32 = 226.0;
             let mut h: f32 = 18.0;
-            let has_header = d.show_tun || d.show_node || d.locked;
+            let has_header = d.show_tun || d.show_node;
             if has_header {
                 h += 22.0;
             }
@@ -723,7 +699,6 @@ fn compute_logical_size(d: &OverlayData) -> (f32, f32) {
         LayoutKind::Card => {
             let w: f32 = 256.0;
             let mut h: f32 = 22.0;
-            // Always show compact header row on card
             h += 22.0;
             if d.show_speed {
                 h += 8.0 + 48.0;
@@ -753,133 +728,6 @@ fn compute_pixel_size(hwnd: HWND, d: &OverlayData) -> (i32, i32, f32) {
     (pw, ph, s)
 }
 
-unsafe fn apply_window_backdrop(
-    hwnd: HWND,
-    theme: ThemeKind,
-    layout: LayoutKind,
-    width: i32,
-    height: i32,
-    layered_passthrough: bool,
-) {
-    let build = build_number();
-    let is_win11 = build >= WINDOWS_11_BUILD;
-
-    // Set extended styles: add WS_EX_LAYERED | WS_EX_TRANSPARENT only in click-through mode
-    let mut ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-    ex_style |= WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    if layered_passthrough {
-        ex_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
-    } else {
-        ex_style &= !(WS_EX_LAYERED | WS_EX_TRANSPARENT);
-    }
-    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style as isize);
-
-    let use_blur = !layered_passthrough && theme != ThemeKind::Oled;
-    let dark = theme != ThemeKind::LightGlass;
-
-    if layered_passthrough {
-        // UpdateLayeredWindow handles alpha & shape itself; reset region & DWM frame
-        SetWindowRgn(hwnd, null_mut(), 0);
-        let zero = MARGINS {
-            cxLeftWidth: 0,
-            cxRightWidth: 0,
-            cyTopHeight: 0,
-            cyBottomHeight: 0,
-        };
-        DwmExtendFrameIntoClientArea(hwnd, &zero);
-        if build >= SYSTEM_BACKDROP_BUILD {
-            set_dwm_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_NONE);
-        }
-        if let Some(set_attr) = composition_attribute() {
-            let mut policy = AccentPolicy {
-                accent_state: ACCENT_DISABLED,
-                accent_flags: 0,
-                gradient_color: 0,
-                animation_id: 0,
-            };
-            let mut data = CompositionAttributeData {
-                attribute: WCA_ACCENT_POLICY,
-                data: (&mut policy as *mut AccentPolicy).cast(),
-                size: size_of::<AccentPolicy>(),
-            };
-            set_attr(hwnd, &mut data);
-        }
-        return;
-    }
-
-    // DWM-composited window (native Windows 11 Acrylic or Windows 10 BlurBehind)
-    let margins = MARGINS {
-        cxLeftWidth: -1,
-        cxRightWidth: -1,
-        cyTopHeight: -1,
-        cyBottomHeight: -1,
-    };
-    DwmExtendFrameIntoClientArea(hwnd, &margins);
-
-    if build >= 18985 {
-        set_dwm_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &BOOL::from(dark));
-    }
-
-    if is_win11 {
-        set_dwm_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
-        // Disable harsh default Windows border so our subtle hairline border shines cleanly
-        set_dwm_attr(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
-    }
-
-    // For Pill shape (or Windows 10), clip window region cleanly to match rounded radius
-    if layout == LayoutKind::Pill {
-        let rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, height, height);
-        SetWindowRgn(hwnd, rgn, 1);
-    } else if !is_win11 {
-        let r = ((12.0 * dpi_scale(hwnd)).round() as i32).max(8);
-        let rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, r * 2, r * 2);
-        SetWindowRgn(hwnd, rgn, 1);
-    } else {
-        SetWindowRgn(hwnd, null_mut(), 1);
-    }
-
-    if build >= SYSTEM_BACKDROP_BUILD {
-        // Prefer official Windows 11 Acrylic backdrop (zero drag lag on Win11!)
-        let backdrop = if use_blur {
-            DWMSBT_TRANSIENTWINDOW
-        } else {
-            DWMSBT_NONE
-        };
-        set_dwm_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop);
-        if let Some(set_attr) = composition_attribute() {
-            let mut policy = AccentPolicy {
-                accent_state: ACCENT_DISABLED,
-                accent_flags: 0,
-                gradient_color: 0,
-                animation_id: 0,
-            };
-            let mut data = CompositionAttributeData {
-                attribute: WCA_ACCENT_POLICY,
-                data: (&mut policy as *mut AccentPolicy).cast(),
-                size: size_of::<AccentPolicy>(),
-            };
-            set_attr(hwnd, &mut data);
-        }
-    } else if let Some(set_attr) = composition_attribute() {
-        let mut policy = AccentPolicy {
-            accent_state: if use_blur {
-                ACCENT_ENABLE_BLURBEHIND
-            } else {
-                ACCENT_DISABLED
-            },
-            accent_flags: 2,
-            gradient_color: 0,
-            animation_id: 0,
-        };
-        let mut data = CompositionAttributeData {
-            attribute: WCA_ACCENT_POLICY,
-            data: (&mut policy as *mut AccentPolicy).cast(),
-            size: size_of::<AccentPolicy>(),
-        };
-        set_attr(hwnd, &mut data);
-    }
-}
-
 unsafe fn sync_window(hwnd: HWND) {
     let (data, pos_init) = snapshot_data();
     if !data.visible {
@@ -894,7 +742,7 @@ unsafe fn sync_window(hwnd: HWND) {
     }
 
     let (width, height, scale_factor) = compute_pixel_size(hwnd, &data);
-    let layered_passthrough = data.locked && data.click_through;
+    let passthrough = data.locked && data.click_through;
 
     let mut need_move = false;
     let (mut target_x, mut target_y) = (data.x, data.y);
@@ -920,38 +768,33 @@ unsafe fn sync_window(hwnd: HWND) {
     let mut need_style = false;
     let mut need_resize = false;
     let mut became_visible = false;
-    LOCAL.with(|loc| {
+    let hovering = LOCAL.with(|loc| {
         let mut loc = loc.borrow_mut();
         if loc.last_width != width || loc.last_height != height {
             need_resize = true;
             loc.last_width = width;
             loc.last_height = height;
         }
-        if loc.last_theme != Some(data.theme)
-            || loc.last_layout != Some(data.layout)
-            || loc.last_layered_passthrough != Some(layered_passthrough)
-            || (need_resize && data.layout == LayoutKind::Pill)
-        {
+        if loc.last_passthrough != Some(passthrough) {
             need_style = true;
-            loc.last_theme = Some(data.theme);
-            loc.last_layout = Some(data.layout);
-            loc.last_layered_passthrough = Some(layered_passthrough);
+            loc.last_passthrough = Some(passthrough);
         }
         if !loc.last_visible {
             became_visible = true;
             loc.last_visible = true;
         }
+        loc.hovering && !data.locked
     });
 
     if need_style {
-        apply_window_backdrop(
-            hwnd,
-            data.theme,
-            data.layout,
-            width,
-            height,
-            layered_passthrough,
-        );
+        let mut ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        ex_style |= WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+        if passthrough {
+            ex_style |= WS_EX_TRANSPARENT;
+        } else {
+            ex_style &= !WS_EX_TRANSPARENT;
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style as isize);
     }
 
     let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
@@ -967,15 +810,22 @@ unsafe fn sync_window(hwnd: HWND) {
     if need_move || need_resize || need_style || became_visible {
         SetWindowPos(hwnd, HWND_TOPMOST, target_x, target_y, width, height, flags);
     }
+
+    present_layered(hwnd, &data, width, height, scale_factor, hovering);
+
     if became_visible {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
+}
 
-    if layered_passthrough {
-        present_layered(hwnd, &data, width, height, scale_factor);
-    } else {
-        InvalidateRect(hwnd, null(), 0);
+unsafe fn redraw_now(hwnd: HWND) {
+    let (data, _) = snapshot_data();
+    if !data.visible {
+        return;
     }
+    let (width, height, scale_factor) = compute_pixel_size(hwnd, &data);
+    let hovering = LOCAL.with(|loc| loc.borrow().hovering && !data.locked);
+    present_layered(hwnd, &data, width, height, scale_factor, hovering);
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -993,15 +843,7 @@ unsafe extern "system" fn wnd_proc(
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let (data, _) = snapshot_data();
-            let layered_passthrough = data.locked && data.click_through;
-            if !layered_passthrough && data.visible {
-                let (w, h, s) = compute_pixel_size(hwnd, &data);
-                let hovering = LOCAL.with(|loc| loc.borrow().hovering);
-                let canvas = render_overlay(&data, w, h, s, hovering, false);
-                blit_canvas_to_dc(hdc, &canvas);
-            }
+            BeginPaint(hwnd, &mut ps);
             EndPaint(hwnd, &ps);
             0
         }
@@ -1164,7 +1006,7 @@ unsafe extern "system" fn wnd_proc(
                     sync_window(hwnd);
                 }
             } else if need_hover_redraw {
-                InvalidateRect(hwnd, null(), 0);
+                redraw_now(hwnd);
             }
             0
         }
@@ -1174,7 +1016,7 @@ unsafe extern "system" fn wnd_proc(
                 loc.hovering = false;
                 loc.tracking_leave = false;
             });
-            InvalidateRect(hwnd, null(), 0);
+            redraw_now(hwnd);
             0
         }
         WM_LBUTTONUP => {
@@ -1255,6 +1097,28 @@ unsafe fn show_context_menu(hwnd: HWND) {
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
     add_item(
+        MENU_STYLE_MONO,
+        if zh { "风格：极简素雅（无彩色）" } else { "Style: Monochrome" },
+        Some(data.style == StyleKind::Mono),
+    );
+    add_item(
+        MENU_STYLE_FROST,
+        if zh { "风格：冰蓝冷调" } else { "Style: Cool Frost" },
+        Some(data.style == StyleKind::Frost),
+    );
+    add_item(
+        MENU_STYLE_WARM,
+        if zh { "风格：暖沙微光" } else { "Style: Warm Sand" },
+        Some(data.style == StyleKind::Warm),
+    );
+    add_item(
+        MENU_STYLE_VIBRANT,
+        if zh { "风格：多彩仪表" } else { "Style: Vibrant" },
+        Some(data.style == StyleKind::Vibrant),
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+
+    add_item(
         MENU_LAYOUT_PILL,
         if zh { "外观：胶囊横条" } else { "Layout: Pill" },
         Some(data.layout == LayoutKind::Pill),
@@ -1273,22 +1137,22 @@ unsafe fn show_context_menu(hwnd: HWND) {
 
     add_item(
         MENU_THEME_MILD,
-        if zh { "材质：轻度毛玻璃" } else { "Style: Mild Frosted" },
+        if zh { "材质：轻度毛玻璃" } else { "Material: Mild Frosted" },
         Some(data.theme == ThemeKind::MildGlass),
     );
     add_item(
         MENU_THEME_DARK,
-        if zh { "材质：深色磨砂" } else { "Style: Dark Frosted" },
+        if zh { "材质：深色磨砂" } else { "Material: Dark Frosted" },
         Some(data.theme == ThemeKind::DarkGlass),
     );
     add_item(
         MENU_THEME_LIGHT,
-        if zh { "材质：浅色磨砂" } else { "Style: Light Frosted" },
+        if zh { "材质：浅色磨砂" } else { "Material: Light Frosted" },
         Some(data.theme == ThemeKind::LightGlass),
     );
     add_item(
         MENU_THEME_OLED,
-        if zh { "材质：纯黑高对比" } else { "Style: Pure Dark" },
+        if zh { "材质：纯黑高对比" } else { "Material: Pure Dark" },
         Some(data.theme == ThemeKind::Oled),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -1336,6 +1200,20 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 let _ = crate::window::show();
             });
             push_event(|ev| ev.open_main = true);
+        }
+        MENU_STYLE_MONO | MENU_STYLE_FROST | MENU_STYLE_WARM | MENU_STYLE_VIBRANT => {
+            let style = match cmd {
+                MENU_STYLE_FROST => StyleKind::Frost,
+                MENU_STYLE_WARM => StyleKind::Warm,
+                MENU_STYLE_VIBRANT => StyleKind::Vibrant,
+                _ => StyleKind::Mono,
+            };
+            {
+                let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
+                guard.data.style = style;
+            }
+            push_event(|ev| ev.style = Some(style));
+            sync_window(hwnd);
         }
         MENU_LAYOUT_PILL | MENU_LAYOUT_COMPACT | MENU_LAYOUT_CARD => {
             let layout = match cmd {
@@ -1427,74 +1305,127 @@ struct Palette {
     text_shadow: Option<Rgba>,
 }
 
-fn palette_for(theme: ThemeKind, layered_fallback: bool) -> Palette {
+fn palette_for(theme: ThemeKind, style: StyleKind) -> Palette {
+    let is_light = theme == ThemeKind::LightGlass;
+
+    let (down, up, proxy, tun_on) = match (style, is_light) {
+        (StyleKind::Mono, false) => (
+            Rgba(248, 250, 252, 236),
+            Rgba(226, 232, 240, 168),
+            Rgba(241, 245, 249, 224),
+            Rgba(248, 250, 252, 235),
+        ),
+        (StyleKind::Mono, true) => (
+            Rgba(15, 23, 42, 240),
+            Rgba(100, 116, 139, 210),
+            Rgba(30, 41, 59, 235),
+            Rgba(15, 23, 42, 235),
+        ),
+        (StyleKind::Frost, false) => (
+            Rgba(191, 219, 254, 255),
+            Rgba(191, 219, 254, 165),
+            Rgba(147, 197, 253, 255),
+            Rgba(147, 197, 253, 255),
+        ),
+        (StyleKind::Frost, true) => (
+            Rgba(29, 78, 216, 255),
+            Rgba(96, 165, 250, 255),
+            Rgba(37, 99, 235, 255),
+            Rgba(37, 99, 235, 255),
+        ),
+        (StyleKind::Warm, false) => (
+            Rgba(245, 222, 179, 255),
+            Rgba(245, 222, 179, 165),
+            Rgba(232, 201, 155, 255),
+            Rgba(243, 213, 165, 255),
+        ),
+        (StyleKind::Warm, true) => (
+            Rgba(146, 64, 14, 255),
+            Rgba(180, 83, 9, 220),
+            Rgba(120, 53, 15, 255),
+            Rgba(180, 83, 9, 255),
+        ),
+        (StyleKind::Vibrant, false) => (
+            Rgba(110, 231, 183, 255),
+            Rgba(125, 211, 252, 255),
+            Rgba(216, 180, 254, 255),
+            Rgba(52, 211, 153, 255),
+        ),
+        (StyleKind::Vibrant, true) => (
+            Rgba(5, 150, 105, 255),
+            Rgba(2, 132, 199, 255),
+            Rgba(124, 58, 237, 255),
+            Rgba(16, 185, 129, 255),
+        ),
+    };
+
     match theme {
         ThemeKind::MildGlass => Palette {
-            bg_top: Rgba(24, 30, 44, if layered_fallback { 164 } else { 112 }),
-            bg_bottom: Rgba(15, 20, 32, if layered_fallback { 148 } else { 92 }),
+            bg_top: Rgba(24, 30, 44, 152),
+            bg_bottom: Rgba(15, 20, 32, 136),
             border: Rgba(255, 255, 255, 26),
             top_gleam: Rgba(255, 255, 255, 20),
-            divider: Rgba(255, 255, 255, 20),
+            divider: Rgba(255, 255, 255, 22),
             chip_bg: Rgba(255, 255, 255, 20),
             chip_border: Rgba(255, 255, 255, 18),
             text: Rgba(248, 250, 252, 255),
-            muted: Rgba(241, 245, 249, 198),
-            down: Rgba(110, 231, 183, 255),
-            up: Rgba(125, 211, 252, 255),
-            proxy: Rgba(233, 213, 255, 255),
-            tun_on: Rgba(52, 211, 153, 255),
-            tun_off: Rgba(148, 163, 184, 210),
-            text_shadow: Some(Rgba(0, 0, 0, 108)),
+            muted: Rgba(235, 240, 248, 186),
+            down,
+            up,
+            proxy,
+            tun_on,
+            tun_off: Rgba(148, 163, 184, 180),
+            text_shadow: Some(Rgba(0, 0, 0, 96)),
         },
         ThemeKind::DarkGlass => Palette {
-            bg_top: Rgba(18, 22, 31, if layered_fallback { 222 } else { 196 }),
-            bg_bottom: Rgba(15, 19, 28, if layered_fallback { 216 } else { 188 }),
-            border: Rgba(255, 255, 255, 30),
-            top_gleam: Rgba(255, 255, 255, 20),
+            bg_top: Rgba(18, 22, 31, 214),
+            bg_bottom: Rgba(14, 18, 26, 206),
+            border: Rgba(255, 255, 255, 28),
+            top_gleam: Rgba(255, 255, 255, 18),
             divider: Rgba(255, 255, 255, 24),
             chip_bg: Rgba(255, 255, 255, 18),
-            chip_border: Rgba(255, 255, 255, 20),
+            chip_border: Rgba(255, 255, 255, 18),
             text: Rgba(241, 245, 249, 255),
-            muted: Rgba(203, 213, 225, 188),
-            down: Rgba(52, 211, 153, 255),
-            up: Rgba(56, 189, 248, 255),
-            proxy: Rgba(192, 132, 252, 255),
-            tun_on: Rgba(52, 211, 153, 255),
-            tun_off: Rgba(148, 163, 184, 190),
+            muted: Rgba(203, 213, 225, 184),
+            down,
+            up,
+            proxy,
+            tun_on,
+            tun_off: Rgba(148, 163, 184, 175),
             text_shadow: None,
         },
         ThemeKind::LightGlass => Palette {
-            bg_top: Rgba(255, 255, 255, if layered_fallback { 226 } else { 204 }),
-            bg_bottom: Rgba(248, 250, 252, if layered_fallback { 220 } else { 196 }),
-            border: Rgba(15, 23, 42, 26),
+            bg_top: Rgba(255, 255, 255, 218),
+            bg_bottom: Rgba(246, 249, 252, 210),
+            border: Rgba(15, 23, 42, 24),
             top_gleam: Rgba(255, 255, 255, 180),
             divider: Rgba(15, 23, 42, 22),
             chip_bg: Rgba(15, 23, 42, 13),
             chip_border: Rgba(15, 23, 42, 18),
             text: Rgba(15, 23, 42, 255),
-            muted: Rgba(51, 65, 85, 188),
-            down: Rgba(5, 150, 105, 255),
-            up: Rgba(2, 132, 199, 255),
-            proxy: Rgba(124, 58, 237, 255),
-            tun_on: Rgba(16, 185, 129, 255),
-            tun_off: Rgba(148, 163, 184, 210),
+            muted: Rgba(51, 65, 85, 184),
+            down,
+            up,
+            proxy,
+            tun_on,
+            tun_off: Rgba(148, 163, 184, 200),
             text_shadow: None,
         },
         ThemeKind::Oled => Palette {
             bg_top: Rgba(8, 10, 14, 240),
             bg_bottom: Rgba(6, 8, 12, 242),
-            border: Rgba(148, 163, 184, 52),
+            border: Rgba(148, 163, 184, 46),
             top_gleam: Rgba(255, 255, 255, 16),
-            divider: Rgba(148, 163, 184, 38),
-            chip_bg: Rgba(148, 163, 184, 28),
-            chip_border: Rgba(148, 163, 184, 34),
+            divider: Rgba(148, 163, 184, 36),
+            chip_bg: Rgba(148, 163, 184, 26),
+            chip_border: Rgba(148, 163, 184, 32),
             text: Rgba(248, 250, 252, 255),
-            muted: Rgba(148, 163, 184, 200),
-            down: Rgba(74, 222, 128, 255),
-            up: Rgba(96, 165, 250, 255),
-            proxy: Rgba(216, 180, 254, 255),
-            tun_on: Rgba(74, 222, 128, 255),
-            tun_off: Rgba(148, 163, 184, 180),
+            muted: Rgba(186, 198, 214, 192),
+            down,
+            up,
+            proxy,
+            tun_on,
+            tun_off: Rgba(148, 163, 184, 175),
             text_shadow: None,
         },
     }
@@ -1503,7 +1434,6 @@ fn palette_for(theme: ThemeKind, layered_fallback: bool) -> Palette {
 struct Canvas {
     width: i32,
     height: i32,
-    /// Premultiplied BGRA pixels, top-down.
     pixels: Vec<u32>,
 }
 
@@ -1664,18 +1594,17 @@ impl Canvas {
         }
         let n = down.len().max(up.len());
         if n < 2 {
-            // Subtle flat baseline when no history yet
             let by = (y + h - 2.0).round() as i32;
             self.draw_hline(
                 x.round() as i32,
                 (x + w).round() as i32,
                 by,
-                Rgba(down_color.0, down_color.1, down_color.2, 70),
+                Rgba(down_color.0, down_color.1, down_color.2, 65),
             );
             return;
         }
 
-        let mut max_v: f32 = 8192.0; // 8 KB/s floor so idle stays calm
+        let mut max_v: f32 = 8192.0;
         for &v in down.iter().chain(up.iter()) {
             if v > max_v {
                 max_v = v;
@@ -1689,7 +1618,6 @@ impl Canvas {
             (px, py)
         };
 
-        // Soft vertical gradient fill under download curve
         let ix0 = x.floor() as i32;
         let ix1 = (x + w).ceil() as i32;
         let iy1 = (y + h).ceil() as i32;
@@ -1704,7 +1632,7 @@ impl Canvas {
             let top_y = (y + h - 1.5 - (v / max_v).clamp(0.0, 1.0) * (h - 3.0)).ceil() as i32;
             for py in top_y.max(y.floor() as i32)..=iy1.min(self.height - 1) {
                 let gy = ((py as f32 - y) / h).clamp(0.0, 1.0);
-                let alpha = ((1.0 - gy) * 76.0).round() as u8;
+                let alpha = ((1.0 - gy) * 62.0).round() as u8;
                 self.blend_pixel(
                     px,
                     py,
@@ -1714,10 +1642,9 @@ impl Canvas {
             }
         }
 
-        // Download & upload antialiased curves
-        let dn_thick = (1.45 * s).clamp(1.2, 2.4);
-        let up_thick = (1.10 * s).clamp(1.0, 1.8);
-        let up_soft = Rgba(up_color.0, up_color.1, up_color.2, 195);
+        let dn_thick = (1.4 * s).clamp(1.2, 2.3);
+        let up_thick = (1.05 * s).clamp(0.95, 1.7);
+        let up_soft = Rgba(up_color.0, up_color.1, up_color.2, (up_color.3 as f32 * 0.78) as u8);
         for i in 0..(n - 1) {
             let (ax, ay) = point_at(down, i);
             let (bx, by) = point_at(down, i + 1);
@@ -1812,7 +1739,6 @@ impl TextBrush {
         let rw = w.min(self.w);
         let rh = h.min(self.h);
 
-        // Clear only the scratch region we'll paint into
         let pixels = std::slice::from_raw_parts_mut(self.bits as *mut u32, (self.w * self.h) as usize);
         for row in 0..rh {
             let start = (row * self.w) as usize;
@@ -1927,29 +1853,15 @@ fn fmt_str(bytes: u64, suffix: &str) -> String {
     format!("{v} {u}{suffix}")
 }
 
-fn render_overlay(
-    d: &OverlayData,
-    w: i32,
-    h: i32,
-    s: f32,
-    hovering: bool,
-    layered_passthrough: bool,
-) -> Canvas {
+fn render_overlay(d: &OverlayData, w: i32, h: i32, s: f32, hovering: bool) -> Canvas {
     let mut canvas = Canvas::new(w, h);
-    let pal = palette_for(d.theme, layered_passthrough);
+    let pal = palette_for(d.theme, d.style);
 
     let radius = match d.layout {
         LayoutKind::Pill => h as f32 * 0.5,
-        LayoutKind::Compact | LayoutKind::Card => {
-            if layered_passthrough || build_number() < WINDOWS_11_BUILD {
-                12.0 * s
-            } else {
-                8.0 * dpi_scale(OVERLAY_HWND.load(Ordering::Acquire))
-            }
-        }
+        LayoutKind::Compact | LayoutKind::Card => 13.0 * s,
     };
 
-    // Main rounded surface with delicate hairline border
     canvas.fill_rounded_rect_grad(
         0.0,
         0.0,
@@ -1960,8 +1872,7 @@ fn render_overlay(
         pal.bg_bottom,
         Some(pal.border),
     );
-    // Subtle top edge glass gleam
-    let gleam_inset = (radius * 0.75).round() as i32;
+    let gleam_inset = (radius * 0.78).round() as i32;
     if w > gleam_inset * 2 + 4 {
         canvas.draw_hline(gleam_inset, w - gleam_inset, 1, pal.top_gleam);
     }
@@ -2008,11 +1919,10 @@ fn render_overlay(
         }
     }
 
-    // Subtle bottom-right resize grip when hovered and unlocked
     if hovering && !d.locked {
         let g = pal.muted;
-        let grip_c = Rgba(g.0, g.1, g.2, 130);
-        let m = 4.0 * s;
+        let grip_c = Rgba(g.0, g.1, g.2, 128);
+        let m = 4.5 * s;
         canvas.draw_line_aa(
             w as f32 - m - 7.0 * s,
             h as f32 - m,
@@ -2087,7 +1997,7 @@ unsafe fn paint_pill(
     h: i32,
     s: f32,
 ) {
-    let mut x = 11.0 * s;
+    let mut x = 12.0 * s;
     let mut first = true;
     let mut sep = |canvas: &mut Canvas, x: &mut f32| {
         if !first {
@@ -2249,7 +2159,7 @@ unsafe fn paint_pill(
         } else {
             &d.node_name
         };
-        let remain = (w as f32 - x - 12.0 * s).max(40.0);
+        let remain = (w as f32 - x - 14.0 * s).max(40.0);
         brush.draw(
             canvas,
             node,
@@ -2260,22 +2170,6 @@ unsafe fn paint_pill(
             (11.0 * s) as i32,
             FW_NORMAL as i32,
             false,
-            pal.muted,
-            pal.text_shadow,
-        );
-    }
-
-    if d.locked {
-        brush.draw(
-            canvas,
-            "🔒",
-            w - (22.0 * s) as i32,
-            0,
-            (16.0 * s) as i32,
-            h,
-            (10.0 * s) as i32,
-            FW_NORMAL as i32,
-            true,
             pal.muted,
             pal.text_shadow,
         );
@@ -2295,15 +2189,14 @@ unsafe fn paint_compact(
     let inner_w = w as f32 - pad * 2.0;
     let mut y = 9.0 * s;
 
-    let has_header = d.show_tun || d.show_node || d.locked;
+    let has_header = d.show_tun || d.show_node;
     if has_header {
         let mut hx = pad;
         if d.show_tun {
             let cw = paint_tun_chip(canvas, brush, d, pal, hx, y + 2.0 * s, s);
             hx += cw + 6.0 * s;
         }
-        let right_reserve = (if d.show_sparkline { 52.0 * s } else { 0.0 })
-            + (if d.locked { 16.0 * s } else { 0.0 });
+        let right_reserve = if d.show_sparkline { 52.0 * s } else { 0.0 };
         if d.show_node {
             let node = if d.node_name.is_empty() {
                 if d.zh { "直连/未选" } else { "Direct" }
@@ -2326,7 +2219,7 @@ unsafe fn paint_compact(
             );
         }
         if d.show_sparkline {
-            let sx = w as f32 - pad - (if d.locked { 16.0 * s } else { 0.0 }) - 48.0 * s;
+            let sx = w as f32 - pad - 48.0 * s;
             canvas.draw_sparkline(
                 sx,
                 y + 2.5 * s,
@@ -2337,21 +2230,6 @@ unsafe fn paint_compact(
                 pal.down,
                 pal.up,
                 s,
-            );
-        }
-        if d.locked {
-            brush.draw(
-                canvas,
-                "🔒",
-                (w as f32 - pad - 14.0 * s) as i32,
-                y as i32,
-                (14.0 * s) as i32,
-                (20.0 * s) as i32,
-                (10.0 * s) as i32,
-                FW_NORMAL as i32,
-                true,
-                pal.muted,
-                pal.text_shadow,
             );
         }
         y += 22.0 * s;
@@ -2530,13 +2408,12 @@ unsafe fn paint_card(
     let inner_w = w as f32 - pad * 2.0;
     let mut y = 10.0 * s;
 
-    // Header row
     let mut hx = pad;
     if d.show_tun {
         let cw = paint_tun_chip(canvas, brush, d, pal, hx, y + 2.0 * s, s);
         hx += cw + 6.0 * s;
     } else {
-        canvas.fill_circle(hx + 4.0 * s, y + 10.5 * s, 3.0 * s, pal.up);
+        canvas.fill_circle(hx + 4.0 * s, y + 10.5 * s, 2.8 * s, pal.tun_on);
         hx += 11.0 * s;
         brush.draw(
             canvas,
@@ -2554,14 +2431,14 @@ unsafe fn paint_card(
         hx += 52.0 * s;
     }
 
-    let status_w = 56.0 * s;
+    let status_w = 40.0 * s;
     if d.show_node {
         let node = if d.node_name.is_empty() {
             if d.zh { "直连/未选" } else { "Direct" }
         } else {
             &d.node_name
         };
-        let avail = (w as f32 - pad - status_w - hx).max(30.0);
+        let avail = (w as f32 - pad - status_w - hx - 4.0 * s).max(30.0);
         brush.draw(
             canvas,
             node,
@@ -2577,13 +2454,7 @@ unsafe fn paint_card(
         );
     }
 
-    let status = if d.locked {
-        if d.zh { "🔒 已锁定" } else { "🔒 Locked" }
-    } else if d.zh {
-        "实时监测"
-    } else {
-        "Live"
-    };
+    let status = if d.zh { "实时" } else { "Live" };
     brush.draw(
         canvas,
         status,
@@ -2848,17 +2719,8 @@ unsafe fn create_dib_from_canvas(screen_dc: HDC, canvas: &Canvas) -> Option<(HDC
     Some((mem_dc, bitmap))
 }
 
-unsafe fn blit_canvas_to_dc(hdc: HDC, canvas: &Canvas) {
-    let Some((mem_dc, bitmap)) = create_dib_from_canvas(hdc, canvas) else {
-        return;
-    };
-    BitBlt(hdc, 0, 0, canvas.width, canvas.height, mem_dc, 0, 0, SRCCOPY);
-    DeleteObject(bitmap as HGDIOBJ);
-    DeleteDC(mem_dc);
-}
-
-unsafe fn present_layered(hwnd: HWND, d: &OverlayData, w: i32, h: i32, s: f32) {
-    let canvas = render_overlay(d, w, h, s, false, true);
+unsafe fn present_layered(hwnd: HWND, d: &OverlayData, w: i32, h: i32, s: f32, hovering: bool) {
+    let canvas = render_overlay(d, w, h, s, hovering);
     let screen_dc = GetDC(null_mut());
     let Some((mem_dc, bitmap)) = create_dib_from_canvas(screen_dc, &canvas) else {
         ReleaseDC(null_mut(), screen_dc);
