@@ -40,12 +40,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     UpdateLayeredWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HMENU, HWND_TOPMOST,
     IDC_ARROW, IDC_SIZEALL, IDC_SIZENWSE, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    ULW_ALPHA, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_NULL, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const CLASS_NAME: PCWSTR = w!("FLCLASH_FLOATING_OVERLAY");
 const WM_OVERLAY_SYNC: u32 = WM_APP + 0x21;
@@ -350,7 +352,12 @@ pub unsafe extern "C" fn flclash_floating_update(json_ptr: *const u8, json_len: 
     let mut need_spawn = false;
     {
         let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
-        let d = &mut guard.data;
+        let Shared {
+            data: d,
+            position_initialized,
+            thread_started,
+            ..
+        } = &mut *guard;
         if let Some(v) = val.get("visible").and_then(Value::as_bool) {
             d.visible = v;
         }
@@ -374,8 +381,8 @@ pub unsafe extern "C" fn flclash_floating_update(json_ptr: *const u8, json_len: 
                     // Explicit reset request from Dart
                     d.x = -1;
                     d.y = -1;
-                    guard.position_initialized = false;
-                } else if !guard.position_initialized {
+                    *position_initialized = false;
+                } else if !*position_initialized {
                     d.x = x;
                     d.y = y;
                 }
@@ -455,8 +462,8 @@ pub unsafe extern "C" fn flclash_floating_update(json_ptr: *const u8, json_len: 
             }
         }
 
-        if d.visible && !guard.thread_started {
-            guard.thread_started = true;
+        if d.visible && !*thread_started {
+            *thread_started = true;
             need_spawn = true;
         }
     }
@@ -681,8 +688,8 @@ fn compute_logical_size(d: &OverlayData) -> (f32, f32) {
             (w.clamp(120.0, 560.0), 34.0)
         }
         LayoutKind::Compact => {
-            let w = 226.0;
-            let mut h = 18.0;
+            let w: f32 = 226.0;
+            let mut h: f32 = 18.0;
             let has_header = d.show_tun || d.show_node || d.locked;
             if has_header {
                 h += 22.0;
@@ -714,8 +721,8 @@ fn compute_logical_size(d: &OverlayData) -> (f32, f32) {
             (w, h.max(40.0))
         }
         LayoutKind::Card => {
-            let w = 256.0;
-            let mut h = 22.0;
+            let w: f32 = 256.0;
+            let mut h: f32 = 22.0;
             // Always show compact header row on card
             h += 22.0;
             if d.show_speed {
@@ -1773,7 +1780,7 @@ impl TextBrush {
             return None;
         }
         SelectObject(dc, bitmap as HGDIOBJ);
-        SetBkMode(dc, OPAQUE);
+        SetBkMode(dc, OPAQUE as i32);
         SetBkColor(dc, 0x0000_0000);
         SetTextColor(dc, 0x00FF_FFFF);
         Some(Self {

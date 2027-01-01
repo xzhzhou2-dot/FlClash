@@ -218,7 +218,7 @@ class _FloatingWindowManagerState extends ConsumerState<FloatingWindowManager> {
       start = byName['GLOBAL'] ?? groups.first;
     } else {
       start = groups.firstWhere(
-        (g) => !g.hidden && g.name != 'GLOBAL',
+        (g) => g.hidden != true && g.name != 'GLOBAL',
         orElse: () => groups.first,
       );
     }
