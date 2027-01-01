@@ -9,6 +9,8 @@ mod editor;
 mod embedded;
 #[cfg(desktop)]
 mod entry;
+#[cfg(target_os = "windows")]
+mod floating;
 mod fonts;
 mod frb_generated;
 mod launch;

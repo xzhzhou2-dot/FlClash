@@ -1,0 +1,91 @@
+name: Build Windows (Floating Window)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'feat/floating-window'
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.50.3'
+
+jobs:
+  build-windows:
+    name: Windows amd64 Release Package
+    runs-on: windows-2022
+    steps:
+      - name: Enable git long paths
+        run: git config --global core.longpaths true
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install NASM
+        shell: bash
+        run: |
+          choco install nasm --no-progress -y > /dev/null
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-floating-release
+          workspaces: |
+            concord
+            services/helper
+            services/door
+            services/cli
+            services/host
+            services/tunnel
+            plugins/bridge/rust
+          cache-directories: .dart_tool/hooks_runner
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: master
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Get Flutter dependencies
+        run: |
+          flutter --version
+          flutter pub get
+
+      - name: Verify modified Rust & Dart code
+        shell: bash
+        run: |
+          cargo check --manifest-path plugins/bridge/rust/Cargo.toml
+          flutter analyze \
+            lib/models/floating_window.dart \
+            lib/common/floating_window_bridge.dart \
+            lib/providers/floating_window.dart \
+            lib/manager/floating_window_manager.dart \
+            lib/views/config/floating_window.dart \
+            lib/application.dart \
+            lib/views/tools.dart
+
+      - name: Fetch CA certificates
+        shell: bash
+        run: bash concord/tool/fetch_ca_bundle.sh
+
+      - name: Package Windows release (exe + zip)
+        run: dart tool/package.dart windows --env stable -v
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: flclash-windows-amd64
+          path: ./dist
+          retention-days: 14
+          overwrite: true

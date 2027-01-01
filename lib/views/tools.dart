@@ -15,6 +15,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'config/cli_and_ai.dart';
 import 'config/dns.dart';
+import 'config/floating_window.dart';
 import 'config/mitm.dart';
 import 'config/network.dart';
 import 'config/on_demand.dart';
@@ -83,6 +84,7 @@ class _ToolViewState extends ConsumerState<ToolsView> {
       items: [
         const _LocaleItem(),
         const _ThemeItem(),
+        if (system.isWindows) const _FloatingWindowItem(),
         if (system.isDesktop) const _HotkeyItem(),
         const CliAndAiEntry(),
         const _BackupItem(),
@@ -166,6 +168,22 @@ class _ThemeItem extends StatelessWidget {
       leading: const GlyphIcon(AppGlyphs.paintbrush),
       title: Text(context.appLocalizations.theme),
       widget: const ThemeView(),
+    );
+  }
+}
+
+class _FloatingWindowItem extends StatelessWidget {
+  const _FloatingWindowItem();
+
+  @override
+  Widget build(BuildContext context) {
+    final isZh = Localizations.localeOf(
+      context,
+    ).languageCode.toLowerCase().startsWith('zh');
+    return ListItem.open(
+      leading: const GlyphIcon(AppGlyphs.speed),
+      title: Text(isZh ? '悬浮窗' : 'Floating Window'),
+      widget: const FloatingWindowView(),
     );
   }
 }
