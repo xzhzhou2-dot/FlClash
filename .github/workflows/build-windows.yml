@@ -71,6 +71,7 @@ jobs:
             lib/common/floating_window_bridge.dart \
             lib/providers/floating_window.dart \
             lib/manager/floating_window_manager.dart \
+            lib/manager/leave_manager.dart \
             lib/views/config/floating_window.dart \
             lib/application.dart \
             lib/views/tools.dart

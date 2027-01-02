@@ -5,6 +5,7 @@ import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/host/app_host.dart';
 import 'package:fl_clash/host/app_update.dart';
 import 'package:fl_clash/host/window_requests.dart';
+import 'package:fl_clash/providers/floating_window.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/ui/ui.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
@@ -41,8 +42,17 @@ class _LeaveManagerState extends ConsumerState<LeaveManager> {
   void initState() {
     super.initState();
     widget.shown.addListener(_turned);
+    if (system.isWindows) {
+      ref.listenManual(
+        floatingWindowConfigProvider.select((config) => config.enabled),
+        (_, _) => _schedule(),
+      );
+    }
     _turned();
   }
+
+  bool get _floatingWindowKeepsAlive =>
+      system.isWindows && ref.read(floatingWindowConfigProvider).enabled;
 
   void _turned() {
     final told = host.client.send(HostApi.uiShown(shown: widget.shown.value));
@@ -52,7 +62,7 @@ class _LeaveManagerState extends ConsumerState<LeaveManager> {
 
   void _schedule() {
     _timer?.cancel();
-    _timer = widget.shown.value || widget.stays
+    _timer = widget.shown.value || widget.stays || _floatingWindowKeepsAlive
         ? null
         : Timer(_leavesAfter, () => unawaited(_leave()));
   }
@@ -61,6 +71,7 @@ class _LeaveManagerState extends ConsumerState<LeaveManager> {
       mounted &&
       !widget.shown.value &&
       !isKeptOpen &&
+      !_floatingWindowKeepsAlive &&
       ref.read(initProvider) &&
       // The next app does not check again, so it could not ask in this one's place.
       !ref.read(updateActionProvider.notifier).isBusy &&
