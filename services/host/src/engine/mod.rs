@@ -20,6 +20,8 @@ pub(crate) mod desktop;
 mod dial;
 pub(crate) mod feed;
 pub(crate) mod fetching;
+#[cfg(windows)]
+mod floating;
 pub(crate) mod ground;
 #[cfg(desktop)]
 mod hotkeys;

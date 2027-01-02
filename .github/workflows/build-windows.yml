@@ -65,15 +65,11 @@ jobs:
       - name: Verify modified Rust & Dart code
         shell: bash
         run: |
-          cargo check --manifest-path plugins/bridge/rust/Cargo.toml
+          cargo check --manifest-path services/host/Cargo.toml
           flutter analyze \
             lib/models/floating_window.dart \
-            lib/common/floating_window_bridge.dart \
             lib/providers/floating_window.dart \
-            lib/manager/floating_window_manager.dart \
-            lib/manager/leave_manager.dart \
             lib/views/config/floating_window.dart \
-            lib/application.dart \
             lib/views/tools.dart
 
       - name: Fetch CA certificates

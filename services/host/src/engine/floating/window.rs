@@ -1,17 +1,16 @@
-//! Ultra-lightweight native Win32 floating traffic overlay for Windows.
+//! Native Win32 layered window for the host-resident floating overlay.
 //!
-//! Renders uniformly via a single 32-bit premultiplied BGRA software canvas
-//! presented with `UpdateLayeredWindow` in both unlocked and locked states
-//! (toggling only `WS_EX_TRANSPARENT` when click-through is enabled), ensuring
-//! identical crisp rounded corners and translucency before and after locking.
+//! Uses `UpdateLayeredWindow` uniformly in both unlocked and locked states
+//! (toggling only `WS_EX_TRANSPARENT` when click-through is enabled) so
+//! appearance is 100% identical before and after locking.
 
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use tokio::sync::mpsc::UnboundedSender;
 use windows_sys::core::{w, PCWSTR};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -64,14 +63,14 @@ const MENU_LOCK_PASSTHROUGH: u32 = 1031;
 const MENU_HIDE: u32 = 1040;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LayoutKind {
+pub(super) enum LayoutKind {
     Pill,
     Compact,
     Card,
 }
 
 impl LayoutKind {
-    fn from_str(s: &str) -> Self {
+    pub(super) fn from_str(s: &str) -> Self {
         match s {
             "pill" => Self::Pill,
             "card" => Self::Card,
@@ -79,7 +78,7 @@ impl LayoutKind {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Pill => "pill",
             Self::Compact => "compact",
@@ -89,7 +88,7 @@ impl LayoutKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ThemeKind {
+pub(super) enum ThemeKind {
     MildGlass,
     DarkGlass,
     LightGlass,
@@ -97,7 +96,7 @@ enum ThemeKind {
 }
 
 impl ThemeKind {
-    fn from_str(s: &str) -> Self {
+    pub(super) fn from_str(s: &str) -> Self {
         match s {
             "dark_glass" => Self::DarkGlass,
             "light_glass" => Self::LightGlass,
@@ -106,7 +105,7 @@ impl ThemeKind {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::MildGlass => "mild_glass",
             Self::DarkGlass => "dark_glass",
@@ -117,7 +116,7 @@ impl ThemeKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum StyleKind {
+pub(super) enum StyleKind {
     Mono,
     Frost,
     Warm,
@@ -125,7 +124,7 @@ enum StyleKind {
 }
 
 impl StyleKind {
-    fn from_str(s: &str) -> Self {
+    pub(super) fn from_str(s: &str) -> Self {
         match s {
             "frost" => Self::Frost,
             "warm" => Self::Warm,
@@ -134,7 +133,7 @@ impl StyleKind {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Mono => "mono",
             Self::Frost => "frost",
@@ -145,37 +144,37 @@ impl StyleKind {
 }
 
 #[derive(Clone)]
-struct OverlayData {
-    visible: bool,
-    layout: LayoutKind,
-    theme: ThemeKind,
-    style: StyleKind,
-    scale: i32,
-    opacity: i32,
-    x: i32,
-    y: i32,
-    locked: bool,
-    click_through: bool,
-    snap_to_edge: bool,
-    double_click_open: bool,
-    show_speed: bool,
-    show_total: bool,
-    show_proxy_total: bool,
-    show_sparkline: bool,
-    show_tun: bool,
-    show_node: bool,
-    zh: bool,
-    tun_enabled: bool,
-    running: bool,
-    node_name: String,
-    speed_up: u64,
-    speed_down: u64,
-    total_up: u64,
-    total_down: u64,
-    proxy_up: u64,
-    proxy_down: u64,
-    history_down: Vec<f32>,
-    history_up: Vec<f32>,
+pub(super) struct OverlayData {
+    pub visible: bool,
+    pub layout: LayoutKind,
+    pub theme: ThemeKind,
+    pub style: StyleKind,
+    pub scale: i32,
+    pub opacity: i32,
+    pub x: i32,
+    pub y: i32,
+    pub locked: bool,
+    pub click_through: bool,
+    pub snap_to_edge: bool,
+    pub double_click_open: bool,
+    pub show_speed: bool,
+    pub show_total: bool,
+    pub show_proxy_total: bool,
+    pub show_sparkline: bool,
+    pub show_tun: bool,
+    pub show_node: bool,
+    pub zh: bool,
+    pub tun_enabled: bool,
+    pub running: bool,
+    pub node_name: String,
+    pub speed_up: u64,
+    pub speed_down: u64,
+    pub total_up: u64,
+    pub total_down: u64,
+    pub proxy_up: u64,
+    pub proxy_down: u64,
+    pub history_down: Vec<f32>,
+    pub history_up: Vec<f32>,
 }
 
 impl Default for OverlayData {
@@ -215,288 +214,112 @@ impl Default for OverlayData {
     }
 }
 
-#[derive(Default)]
-struct PendingEvents {
-    open_main: bool,
-    hide: bool,
-    x: Option<i32>,
-    y: Option<i32>,
-    scale: Option<i32>,
-    layout: Option<LayoutKind>,
-    theme: Option<ThemeKind>,
-    style: Option<StyleKind>,
-    locked: Option<bool>,
-    click_through: Option<bool>,
-}
-
-impl PendingEvents {
-    fn is_empty(&self) -> bool {
-        !self.open_main
-            && !self.hide
-            && self.x.is_none()
-            && self.y.is_none()
-            && self.scale.is_none()
-            && self.layout.is_none()
-            && self.theme.is_none()
-            && self.style.is_none()
-            && self.locked.is_none()
-            && self.click_through.is_none()
-    }
-
-    fn take_json(&mut self) -> Option<String> {
-        if self.is_empty() {
-            return None;
-        }
-        let mut map = serde_json::Map::new();
-        if self.open_main {
-            map.insert("openMain".into(), Value::Bool(true));
-        }
-        if self.hide {
-            map.insert("hide".into(), Value::Bool(true));
-        }
-        if let Some(v) = self.x {
-            map.insert("x".into(), Value::from(v));
-        }
-        if let Some(v) = self.y {
-            map.insert("y".into(), Value::from(v));
-        }
-        if let Some(v) = self.scale {
-            map.insert("scale".into(), Value::from(v));
-        }
-        if let Some(v) = self.layout {
-            map.insert("layout".into(), Value::from(v.as_str()));
-        }
-        if let Some(v) = self.theme {
-            map.insert("theme".into(), Value::from(v.as_str()));
-        }
-        if let Some(v) = self.style {
-            map.insert("style".into(), Value::from(v.as_str()));
-        }
-        if let Some(v) = self.locked {
-            map.insert("locked".into(), Value::Bool(v));
-        }
-        if let Some(v) = self.click_through {
-            map.insert("clickThrough".into(), Value::Bool(v));
-        }
-        *self = Self::default();
-        Some(Value::Object(map).to_string())
-    }
+pub(super) enum WindowEvent {
+    OpenMain,
+    Hide,
+    Moved { x: i32, y: i32 },
+    Scaled(i32),
+    SetLayout(LayoutKind),
+    SetTheme(ThemeKind),
+    SetStyle(StyleKind),
+    SetLock { locked: bool, click_through: bool },
 }
 
 struct Shared {
     data: OverlayData,
-    events: PendingEvents,
+    events: UnboundedSender<WindowEvent>,
     thread_started: bool,
     position_initialized: bool,
 }
 
-static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
-static OVERLAY_HWND: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-static HAS_EVENTS: AtomicBool = AtomicBool::new(false);
-
-fn shared() -> &'static Mutex<Shared> {
-    SHARED.get_or_init(|| {
-        Mutex::new(Shared {
-            data: OverlayData::default(),
-            events: PendingEvents::default(),
-            thread_started: false,
-            position_initialized: false,
-        })
-    })
+pub(super) struct OverlayController {
+    shared: Arc<Mutex<Shared>>,
+    hwnd: Arc<AtomicPtr<c_void>>,
 }
 
-fn push_event(update: impl FnOnce(&mut PendingEvents)) {
-    let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
-    update(&mut guard.events);
-    HAS_EVENTS.store(!guard.events.is_empty(), Ordering::Release);
+// Single host-wide pointer used by the Win32 `wnd_proc` callback on the UI thread.
+static ACTIVE_SHARED: Mutex<Option<Arc<Mutex<Shared>>>> = Mutex::new(None);
+
+impl OverlayController {
+    pub(super) fn new(events: UnboundedSender<WindowEvent>) -> Self {
+        let hwnd = Arc::new(AtomicPtr::new(null_mut()));
+        let shared = Arc::new(Mutex::new(Shared {
+            data: OverlayData::default(),
+            events,
+            thread_started: false,
+            position_initialized: false,
+        }));
+        *ACTIVE_SHARED.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared.clone());
+        Self { shared, hwnd }
+    }
+
+    pub(super) fn reset_position(&self) {
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.position_initialized = false;
+        guard.data.x = -1;
+        guard.data.y = -1;
+    }
+
+    pub(super) fn update(&self, next: OverlayData) {
+        let mut need_spawn = false;
+        {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_x = guard.data.x;
+            let prev_y = guard.data.y;
+            let pos_init = guard.position_initialized;
+            guard.data = next;
+            if pos_init && (guard.data.x >= 0 || guard.data.y >= 0) {
+                guard.data.x = prev_x;
+                guard.data.y = prev_y;
+            }
+            if guard.data.visible && !guard.thread_started {
+                guard.thread_started = true;
+                need_spawn = true;
+            }
+        }
+
+        if need_spawn {
+            let shared = self.shared.clone();
+            let hwnd_ref = self.hwnd.clone();
+            let _ = std::thread::Builder::new()
+                .name("flclash-floating".into())
+                .spawn(move || overlay_thread(shared, hwnd_ref));
+        } else {
+            let hwnd = self.hwnd.load(Ordering::Acquire);
+            if !hwnd.is_null() {
+                unsafe {
+                    PostMessageW(hwnd, WM_OVERLAY_SYNC, 0, 0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn close(&self) {
+        let hwnd = self.hwnd.load(Ordering::Acquire);
+        if !hwnd.is_null() {
+            unsafe {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+}
+
+fn active_shared() -> Option<Arc<Mutex<Shared>>> {
+    ACTIVE_SHARED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn send_event(event: WindowEvent) {
+    if let Some(shared) = active_shared() {
+        let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = guard.events.send(event);
+    }
 }
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
-}
-
-/// Updates the floating window configuration and live metrics from Dart.
-///
-/// # Safety
-/// `json_ptr` must be valid for `json_len` readable UTF-8 bytes.
-#[no_mangle]
-pub unsafe extern "C" fn flclash_floating_update(json_ptr: *const u8, json_len: usize) -> i32 {
-    if json_ptr.is_null() || json_len == 0 {
-        return -1;
-    }
-    let slice = std::slice::from_raw_parts(json_ptr, json_len);
-    let Ok(val) = serde_json::from_slice::<Value>(slice) else {
-        return -2;
-    };
-
-    let mut need_spawn = false;
-    {
-        let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
-        let Shared {
-            data: d,
-            position_initialized,
-            thread_started,
-            ..
-        } = &mut *guard;
-
-        if let Some(v) = val.get("visible").and_then(Value::as_bool) {
-            d.visible = v;
-        }
-        if let Some(v) = val.get("layout").and_then(Value::as_str) {
-            d.layout = LayoutKind::from_str(v);
-        }
-        if let Some(v) = val.get("theme").and_then(Value::as_str) {
-            d.theme = ThemeKind::from_str(v);
-        }
-        if let Some(v) = val.get("style").and_then(Value::as_str) {
-            d.style = StyleKind::from_str(v);
-        }
-        if let Some(v) = val.get("scale").and_then(Value::as_i64) {
-            d.scale = (v as i32).clamp(75, 145);
-        }
-        if let Some(v) = val.get("opacity").and_then(Value::as_i64) {
-            d.opacity = (v as i32).clamp(30, 100);
-        }
-        if let Some(x) = val.get("x").and_then(Value::as_i64) {
-            if let Some(y) = val.get("y").and_then(Value::as_i64) {
-                let x = x as i32;
-                let y = y as i32;
-                if x < 0 && y < 0 {
-                    d.x = -1;
-                    d.y = -1;
-                    *position_initialized = false;
-                } else if !*position_initialized {
-                    d.x = x;
-                    d.y = y;
-                }
-            }
-        }
-        if let Some(v) = val.get("locked").and_then(Value::as_bool) {
-            d.locked = v;
-        }
-        if let Some(v) = val.get("clickThrough").and_then(Value::as_bool) {
-            d.click_through = v;
-        }
-        if let Some(v) = val.get("snapToEdge").and_then(Value::as_bool) {
-            d.snap_to_edge = v;
-        }
-        if let Some(v) = val.get("doubleClickOpen").and_then(Value::as_bool) {
-            d.double_click_open = v;
-        }
-        if let Some(v) = val.get("showSpeed").and_then(Value::as_bool) {
-            d.show_speed = v;
-        }
-        if let Some(v) = val.get("showTotal").and_then(Value::as_bool) {
-            d.show_total = v;
-        }
-        if let Some(v) = val.get("showProxyTotal").and_then(Value::as_bool) {
-            d.show_proxy_total = v;
-        }
-        if let Some(v) = val.get("showSparkline").and_then(Value::as_bool) {
-            d.show_sparkline = v;
-        }
-        if let Some(v) = val.get("showTun").and_then(Value::as_bool) {
-            d.show_tun = v;
-        }
-        if let Some(v) = val.get("showNode").and_then(Value::as_bool) {
-            d.show_node = v;
-        }
-        if let Some(v) = val.get("zh").and_then(Value::as_bool) {
-            d.zh = v;
-        }
-        if let Some(v) = val.get("tunEnabled").and_then(Value::as_bool) {
-            d.tun_enabled = v;
-        }
-        if let Some(v) = val.get("running").and_then(Value::as_bool) {
-            d.running = v;
-        }
-        if let Some(v) = val.get("nodeName").and_then(Value::as_str) {
-            d.node_name.clear();
-            d.node_name.push_str(v);
-        }
-        if let Some(v) = val.get("speedUp").and_then(Value::as_u64) {
-            d.speed_up = v;
-        }
-        if let Some(v) = val.get("speedDown").and_then(Value::as_u64) {
-            d.speed_down = v;
-        }
-        if let Some(v) = val.get("totalUp").and_then(Value::as_u64) {
-            d.total_up = v;
-        }
-        if let Some(v) = val.get("totalDown").and_then(Value::as_u64) {
-            d.total_down = v;
-        }
-        if let Some(v) = val.get("proxyUp").and_then(Value::as_u64) {
-            d.proxy_up = v;
-        }
-        if let Some(v) = val.get("proxyDown").and_then(Value::as_u64) {
-            d.proxy_down = v;
-        }
-        if let Some(arr) = val.get("historyDown").and_then(Value::as_array) {
-            d.history_down.clear();
-            for item in arr.iter().take(24) {
-                d.history_down.push(item.as_f64().unwrap_or(0.0) as f32);
-            }
-        }
-        if let Some(arr) = val.get("historyUp").and_then(Value::as_array) {
-            d.history_up.clear();
-            for item in arr.iter().take(24) {
-                d.history_up.push(item.as_f64().unwrap_or(0.0) as f32);
-            }
-        }
-
-        if d.visible && !*thread_started {
-            *thread_started = true;
-            need_spawn = true;
-        }
-    }
-
-    if need_spawn {
-        let _ = std::thread::Builder::new()
-            .name("flclash-floating".into())
-            .spawn(overlay_thread);
-    } else {
-        let hwnd = OVERLAY_HWND.load(Ordering::Acquire);
-        if !hwnd.is_null() {
-            PostMessageW(hwnd, WM_OVERLAY_SYNC, 0, 0);
-        }
-    }
-    0
-}
-
-/// Polls pending user interaction events as UTF-8 JSON. Returns bytes written, or `0`.
-///
-/// # Safety
-/// `buf` must be valid for `buf_len` writable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn flclash_floating_poll_events(buf: *mut u8, buf_len: usize) -> usize {
-    if !HAS_EVENTS.load(Ordering::Acquire) || buf.is_null() || buf_len == 0 {
-        return 0;
-    }
-    let json = {
-        let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
-        let out = guard.events.take_json();
-        HAS_EVENTS.store(false, Ordering::Release);
-        out
-    };
-    let Some(json) = json else {
-        return 0;
-    };
-    let bytes = json.as_bytes();
-    let len = bytes.len().min(buf_len);
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, len);
-    len
-}
-
-/// Closes and cleans up the floating overlay window on application exit.
-#[no_mangle]
-pub extern "C" fn flclash_floating_close() {
-    let hwnd = OVERLAY_HWND.load(Ordering::Acquire);
-    if !hwnd.is_null() {
-        unsafe {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
-        }
-    }
 }
 
 struct WindowLocal {
@@ -537,7 +360,7 @@ thread_local! {
     static LOCAL: std::cell::RefCell<WindowLocal> = std::cell::RefCell::new(WindowLocal::default());
 }
 
-fn overlay_thread() {
+fn overlay_thread(shared: Arc<Mutex<Shared>>, hwnd_ref: Arc<AtomicPtr<c_void>>) {
     unsafe {
         let instance = GetModuleHandleW(null());
         let class = WNDCLASSW {
@@ -550,7 +373,6 @@ fn overlay_thread() {
         };
         RegisterClassW(&class);
 
-        // Always WS_EX_LAYERED so unlocked & locked render identically via UpdateLayeredWindow.
         let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
         let hwnd = CreateWindowExW(
             ex_style,
@@ -567,12 +389,12 @@ fn overlay_thread() {
             null(),
         );
         if hwnd.is_null() {
-            let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.thread_started = false;
             return;
         }
 
-        OVERLAY_HWND.store(hwnd, Ordering::Release);
+        hwnd_ref.store(hwnd, Ordering::Release);
         sync_window(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
@@ -581,14 +403,17 @@ fn overlay_thread() {
             DispatchMessageW(&msg);
         }
 
-        OVERLAY_HWND.store(null_mut(), Ordering::Release);
-        let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
+        hwnd_ref.store(null_mut(), Ordering::Release);
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.thread_started = false;
     }
 }
 
 fn snapshot_data() -> (OverlayData, bool) {
-    let guard = shared().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(shared) = active_shared() else {
+        return (OverlayData::default(), false);
+    };
+    let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
     (guard.data.clone(), guard.position_initialized)
 }
 
@@ -756,8 +581,8 @@ unsafe fn sync_window(hwnd: HWND) {
             target_x = target_x.clamp(work.left, (work.right - width).max(work.left));
             target_y = target_y.clamp(work.top, (work.bottom - height).max(work.top));
         }
-        {
-            let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shared) = active_shared() {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.data.x = target_x;
             guard.data.y = target_y;
             guard.position_initialized = true;
@@ -981,8 +806,8 @@ unsafe extern "system" fn wnd_proc(
                     0,
                     SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 );
-                {
-                    let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(shared) = active_shared() {
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                     guard.data.x = nx;
                     guard.data.y = ny;
                     guard.position_initialized = true;
@@ -993,15 +818,15 @@ unsafe extern "system" fn wnd_proc(
                 let dx = (cursor.x - r_start_x) as f32 / dpi_scale(hwnd);
                 let next_scale = (r_start_scale as f32 + dx * 0.45).round() as i32;
                 let next_scale = next_scale.clamp(75, 145);
-                let changed = {
-                    let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
+                let changed = active_shared().is_some_and(|shared| {
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.data.scale != next_scale {
                         guard.data.scale = next_scale;
                         true
                     } else {
                         false
                     }
-                };
+                });
                 if changed {
                     sync_window(hwnd);
                 }
@@ -1032,15 +857,10 @@ unsafe extern "system" fn wnd_proc(
                 ReleaseCapture();
                 let (data, _) = snapshot_data();
                 if was_dragging {
-                    push_event(|ev| {
-                        ev.x = Some(data.x);
-                        ev.y = Some(data.y);
-                    });
+                    send_event(WindowEvent::Moved { x: data.x, y: data.y });
                 }
                 if was_resizing {
-                    push_event(|ev| {
-                        ev.scale = Some(data.scale);
-                    });
+                    send_event(WindowEvent::Scaled(data.scale));
                 }
             }
             0
@@ -1048,12 +868,7 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDBLCLK => {
             let (data, _) = snapshot_data();
             if data.double_click_open && !(data.locked && data.click_through) {
-                let _ = std::thread::spawn(|| {
-                    let _ = crate::window::show();
-                });
-                push_event(|ev| {
-                    ev.open_main = true;
-                });
+                send_event(WindowEvent::OpenMain);
             }
             0
         }
@@ -1195,12 +1010,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
     DestroyMenu(menu);
 
     match cmd {
-        MENU_OPEN_MAIN => {
-            let _ = std::thread::spawn(|| {
-                let _ = crate::window::show();
-            });
-            push_event(|ev| ev.open_main = true);
-        }
+        MENU_OPEN_MAIN => send_event(WindowEvent::OpenMain),
         MENU_STYLE_MONO | MENU_STYLE_FROST | MENU_STYLE_WARM | MENU_STYLE_VIBRANT => {
             let style = match cmd {
                 MENU_STYLE_FROST => StyleKind::Frost,
@@ -1208,12 +1018,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 MENU_STYLE_VIBRANT => StyleKind::Vibrant,
                 _ => StyleKind::Mono,
             };
-            {
-                let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
-                guard.data.style = style;
-            }
-            push_event(|ev| ev.style = Some(style));
-            sync_window(hwnd);
+            send_event(WindowEvent::SetStyle(style));
         }
         MENU_LAYOUT_PILL | MENU_LAYOUT_COMPACT | MENU_LAYOUT_CARD => {
             let layout = match cmd {
@@ -1221,12 +1026,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 MENU_LAYOUT_CARD => LayoutKind::Card,
                 _ => LayoutKind::Compact,
             };
-            {
-                let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
-                guard.data.layout = layout;
-            }
-            push_event(|ev| ev.layout = Some(layout));
-            sync_window(hwnd);
+            send_event(WindowEvent::SetLayout(layout));
         }
         MENU_THEME_MILD | MENU_THEME_DARK | MENU_THEME_LIGHT | MENU_THEME_OLED => {
             let theme = match cmd {
@@ -1235,47 +1035,23 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 MENU_THEME_OLED => ThemeKind::Oled,
                 _ => ThemeKind::MildGlass,
             };
-            {
-                let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
-                guard.data.theme = theme;
-            }
-            push_event(|ev| ev.theme = Some(theme));
-            sync_window(hwnd);
+            send_event(WindowEvent::SetTheme(theme));
         }
         MENU_LOCK_POS => {
             let next_locked = !(data.locked && !data.click_through);
-            {
-                let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
-                guard.data.locked = next_locked;
-                guard.data.click_through = false;
-            }
-            push_event(|ev| {
-                ev.locked = Some(next_locked);
-                ev.click_through = Some(false);
+            send_event(WindowEvent::SetLock {
+                locked: next_locked,
+                click_through: false,
             });
-            sync_window(hwnd);
         }
         MENU_LOCK_PASSTHROUGH => {
             let next_locked = !(data.locked && data.click_through);
-            {
-                let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
-                guard.data.locked = next_locked;
-                guard.data.click_through = true;
-            }
-            push_event(|ev| {
-                ev.locked = Some(next_locked);
-                ev.click_through = Some(true);
+            send_event(WindowEvent::SetLock {
+                locked: next_locked,
+                click_through: true,
             });
-            sync_window(hwnd);
         }
-        MENU_HIDE => {
-            {
-                let mut guard = shared().lock().unwrap_or_else(|e| e.into_inner());
-                guard.data.visible = false;
-            }
-            push_event(|ev| ev.hide = true);
-            sync_window(hwnd);
-        }
+        MENU_HIDE => send_event(WindowEvent::Hide),
         _ => {}
     }
 }

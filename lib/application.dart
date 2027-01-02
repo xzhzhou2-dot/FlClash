@@ -8,7 +8,6 @@ import 'package:fl_clash/common/window.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/host/run.dart';
 import 'package:fl_clash/l10n/l10n.dart';
-import 'package:fl_clash/manager/floating_window_manager.dart';
 import 'package:fl_clash/manager/hotkey_manager.dart';
 import 'package:fl_clash/manager/manager.dart';
 import 'package:fl_clash/providers/providers.dart';
@@ -44,18 +43,16 @@ Widget buildManagerStack({
     HostKind.desktop => WindowManager(
       terminateSignals: terminateSignals,
       child: DesktopManager(
-        child: FloatingWindowManager(
-          child: HotKeyManager(
-            child: PasswordManager(
-              child: shared(switch (window) {
-                final window? => LeaveManager(
-                  shown: window.shown,
-                  stays: isUnpackedImage(Platform.resolvedExecutable),
-                  child: WindowHeaderContainer(child: child),
-                ),
-                _ => WindowHeaderContainer(child: child),
-              }),
-            ),
+        child: HotKeyManager(
+          child: PasswordManager(
+            child: shared(switch (window) {
+              final window? => LeaveManager(
+                shown: window.shown,
+                stays: isUnpackedImage(Platform.resolvedExecutable),
+                child: WindowHeaderContainer(child: child),
+              ),
+              _ => WindowHeaderContainer(child: child),
+            }),
           ),
         ),
       ),

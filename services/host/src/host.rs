@@ -85,7 +85,7 @@ pub struct Host {
     /// Tells a client whether the revisions it holds are from this run.
     run: String,
     pub(crate) build: String,
-    home: Home,
+    pub(crate) home: Home,
     records: Arc<Records>,
     log: Log,
     phase: Arc<Mutex<Phase>>,

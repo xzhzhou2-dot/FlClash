@@ -1,11 +1,24 @@
+import 'dart:async';
+
 import 'package:fl_clash/models/floating_window.dart';
 import 'package:fl_clash/providers/floating_window.dart';
 import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-class FloatingWindowView extends ConsumerWidget {
+class FloatingWindowView extends ConsumerStatefulWidget {
   const FloatingWindowView({super.key});
+
+  @override
+  ConsumerState<FloatingWindowView> createState() => _FloatingWindowViewState();
+}
+
+class _FloatingWindowViewState extends ConsumerState<FloatingWindowView> {
+  @override
+  void initState() {
+    super.initState();
+    unawaited(ref.read(floatingWindowConfigProvider.notifier).reload());
+  }
 
   bool _isZh(BuildContext context) =>
       Localizations.localeOf(context).languageCode.toLowerCase().startsWith(
@@ -33,7 +46,7 @@ class FloatingWindowView extends ConsumerWidget {
   };
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final zh = _isZh(context);
     final config = ref.watch(floatingWindowConfigProvider);
     final notifier = ref.read(floatingWindowConfigProvider.notifier);
@@ -48,8 +61,8 @@ class FloatingWindowView extends ConsumerWidget {
                 title: Text(zh ? '启用桌面悬浮窗' : 'Enable Floating Window'),
                 subtitle: Text(
                   zh
-                      ? '原生轻量置顶窗口，支持拖拽、右下角缩放与右键菜单'
-                      : 'Lightweight native overlay with drag, resize & context menu',
+                      ? '由后台宿主独立渲染，关闭主窗后自动释放前端内存，浮窗仍常驻'
+                      : 'Hosted by background daemon; stays alive with minimal RAM after closing main window',
                 ),
                 value: config.enabled,
                 onChanged: (value) =>
@@ -110,7 +123,9 @@ class FloatingWindowView extends ConsumerWidget {
             title: zh ? '位置与交互' : 'Position & Behavior',
             items: [
               ListItem.toggle(
-                title: Text(zh ? '双击唤出主窗口' : 'Double-click to Show Main Window'),
+                title: Text(
+                  zh ? '双击唤出主窗口' : 'Double-click to Show Main Window',
+                ),
                 subtitle: Text(
                   zh
                       ? '双击悬浮窗快速打开或前置 FlClash'
@@ -161,7 +176,9 @@ class FloatingWindowView extends ConsumerWidget {
             title: zh ? '自定义显示项' : 'Visible Metrics',
             items: [
               ListItem.toggle(
-                title: Text(zh ? '上下行实时速度' : 'Real-time Upload / Download Speed'),
+                title: Text(
+                  zh ? '上下行实时速度' : 'Real-time Upload / Download Speed',
+                ),
                 value: config.showSpeed,
                 onChanged: (value) =>
                     notifier.update((s) => s.copyWith(showSpeed: value)),

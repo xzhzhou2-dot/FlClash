@@ -9,6 +9,8 @@ use super::app::{Asked, Resident};
 use super::app_update::Replaces;
 use super::autostart;
 use super::control::{Done, Engine, Starts};
+#[cfg(windows)]
+use super::floating;
 use super::hotkeys;
 use super::links;
 use super::network;
@@ -219,6 +221,8 @@ impl Host {
                 self.outlast_app(engine, system.clone(), quits.clone());
             }
             tray::start(engine, system, name, refused, at_login);
+            #[cfg(windows)]
+            floating::start(engine, self.home.data.clone());
         }
     }
 
